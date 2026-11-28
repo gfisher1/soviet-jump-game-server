@@ -33,7 +33,7 @@ GAME_PORT = int(os.environ.get("SJG_GAME_PORT", "42010"))
 JWT_SECRET = os.environ.get("SJG_JWT_SECRET", "sjg-local-secret")
 DEFAULT_ACCOUNT_GROUP = os.environ.get("SJG_ACCOUNT_GROUP", "Administrator")
 
-app = FastAPI(title="Soviet Jump Game - local backend", version="1.2.1")
+app = FastAPI(title="Soviet Jump Game - local backend", version="1.2.2")
 
 # In-memory registry of game servers (populated via /server/heartbeat).
 _servers: Dict[str, "ServerInstance"] = {}
@@ -86,6 +86,7 @@ class ServerListing(BaseModel):
     state: str = "AcceptingPlayers"
     private: bool = False
     password: bool = False
+    static: bool = False
 
 
 # --------------------------------------------------------------------------------------
@@ -192,12 +193,7 @@ def _pick_server() -> Optional[ServerInstance]:
     return None
 
 
-def configured_server() -> ServerInstance:
-    """The matchmaking pick: the best live server, else the statically-configured
-    fallback (see SJG_PUBLIC_HOST / SJG_GAME_PORT)."""
-    inst = _pick_server()
-    if inst is not None:
-        return inst
+def _static_fallback() -> ServerInstance:
     return ServerInstance(
         SessionId="localdev",
         Address=PUBLIC_HOST,
@@ -205,6 +201,23 @@ def configured_server() -> ServerInstance:
         State="AcceptingPlayers",
         Metadata={"Environment": {"fullyQualifiedDomainName": PUBLIC_HOST}},
     )
+
+
+def configured_server(allow_fallback: bool = False) -> Optional[ServerInstance]:
+    """The matchmaking pick: the best live server that is still in its waiting area.
+
+    When every live server has already left its waiting area (its round is under way) this
+    returns None and the caller answers Success: false, so the client retries and waits for an
+    open server instead of being dropped into a match that has already started. The fixed
+    host:port fallback is only used for private matches (and only before any server has
+    registered) - never for public matchmaking.
+    """
+    inst = _pick_server()
+    if inst is not None:
+        return inst
+    if allow_fallback and not _servers:
+        return _static_fallback()
+    return None
 
 
 # --------------------------------------------------------------------------------------
@@ -233,7 +246,7 @@ async def regions() -> List[str]:
 @app.post("/server/private/create")
 async def private_create(request: Request) -> MinimalServerInstance:
     code = (await request.body()).decode("utf-8", "ignore").strip() or str(uuid.uuid4())[:6]
-    inst = configured_server()
+    inst = configured_server(allow_fallback=True) or _static_fallback()
     inst.Code = code
     inst.Private = True
     _servers[inst.SessionId] = inst
@@ -245,13 +258,18 @@ async def private_connect(code: str) -> MinimalServerInstance:
     for inst in _servers.values():
         if (inst.Code or "").lower() == code.lower():
             return _minimal(inst)
-    return _minimal(configured_server())
+    return _minimal(configured_server(allow_fallback=True) or _static_fallback())
 
 
 @app.get("/server/public/{region}")
 async def public_match(region: str, auto: str = "0") -> MinimalServerInstance:
     _ = (region, auto)
-    return _minimal(configured_server())
+    inst = configured_server(allow_fallback=False)
+    if inst is None:
+        # No server is in its waiting area right now. Tell the client to retry (it backs off and
+        # asks again) rather than dropping it into a match that has already started.
+        return MinimalServerInstance(Success=False, IP=PUBLIC_HOST, Port=GAME_PORT)
+    return _minimal(inst)
 
 
 @app.post("/server/heartbeat")
@@ -285,12 +303,16 @@ async def list_servers() -> List[ServerListing]:
             region=inst.Region,
             state=inst.State or "AcceptingPlayers",
             private=bool(inst.Private),
+            static=bool(md.get("Static", False)),
         ))
 
-    for inst in _static_servers():
-        add(inst)
-
     _prune_stale()
+    if not _servers:
+        # Only fall back to the static list before any real server has registered (cold start);
+        # a static entry is always "accepting" and would otherwise be picked as a join target.
+        for inst in _static_servers():
+            add(inst)
+
     for inst in _servers.values():
         add(inst)
 
