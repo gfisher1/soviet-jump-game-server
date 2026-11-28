@@ -32,7 +32,16 @@ That starts both roles:
 | Role | Port | What it is |
 | --- | --- | --- |
 | `sjg-api` | `8080/tcp` | Backend the patched client talks to |
-| `sjg-gameserver` | `42010/udp` | The actual gameplay server (Bolt over UDP) |
+| `sjg-gameserver` | `42010+/udp` | The actual gameplay server (Bolt over UDP) |
+
+### Multiple matches
+
+One game process hosts one match at a time. Set `SJG_MATCH_COUNT` (e.g. `3`) to run that
+many instances side by side: they listen on consecutive UDP ports starting at
+`SJG_GAME_PORT` (`42010`, `42011`, `42012`, ...) and each registers itself with the
+backend. Matchmaking routes players to a server whose round has not started yet, so
+publish/forward the whole port range. A finished match shuts its own game process down
+and the launcher restarts it automatically as a fresh lobby.
 
 ### Letting players in
 
@@ -42,7 +51,7 @@ Its installer asks the player to choose a play mode:
 
 | Mode | What **MATCHMAKING** does |
 | --- | --- |
-| **online** (default) | Refreshes the server list, joins the first server it finds, and falls back to a local bot match if the backend is unreachable. |
+| **online** (default) | Asks the backend for the best server that is still accepting players (never one mid-round), and keeps retrying while every match is busy before falling back to a local bot match. |
 | **offline** | Hosts a local bot match on the player's own PC — no server, no account, no internet. |
 
 Point clients at your server with `Server.ApiBaseUrl` (the default is the public

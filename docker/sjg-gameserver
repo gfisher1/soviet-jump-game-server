@@ -6,13 +6,22 @@
 # launches the retail client under Wine; the game then boots its headless
 # manager and hosts a Bolt session on UDP ${SJG_GAME_PORT}.
 #
+# One game process hosts exactly one match at a time, so this launcher can run
+# several of them side by side: ${SJG_MATCH_COUNT} instances (default 1) on
+# consecutive UDP ports ${SJG_GAME_PORT}+i. Each instance gets its port through
+# the SJG_HOST_PORT environment variable (the BepInEx patch reads it), so all
+# instances can share the same game directory, Wine prefix and X display.
+# Instances are supervised: a crashed instance is restarted on its own, the
+# others keep running.
+#
 # NO GAME CODE IS SHIPPED. Mount your own copy of the game at ${SJG_GAME_DIR}.
 # ---------------------------------------------------------------------------
-set -euo pipefail
+set -uo pipefail
 
 GAME_DIR="${SJG_GAME_DIR:-/game}"
 MAP="${SJG_MATCH_MAP:-Soviet Jump Game Map A}"
-PORT="${SJG_GAME_PORT:-42010}"
+BASE_PORT="${SJG_GAME_PORT:-42010}"
+COUNT="${SJG_MATCH_COUNT:-1}"
 
 export WINEPREFIX="${WINEPREFIX:-/wine}"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-winhttp=n,b}"
@@ -23,6 +32,11 @@ if [ ! -f "${GAME_DIR}/SovietJumpGame.exe" ]; then
     echo "[sjg] no game files found: ${GAME_DIR}/SovietJumpGame.exe" >&2
     echo "[sjg] mount your retail game folder there (see the wiki: Deployment)." >&2
     exit 1
+fi
+
+if ! [[ "${COUNT}" =~ ^[0-9]+$ ]] || [ "${COUNT}" -lt 1 ]; then
+    echo "[sjg] invalid SJG_MATCH_COUNT='${COUNT}', using 1" >&2
+    COUNT=1
 fi
 
 mkdir -p "${WINEPREFIX}"
@@ -36,11 +50,10 @@ if ! touch "${GAME_DIR}/~HeadlessDebug.txt" 2>/dev/null; then
     echo "[sjg] warning: could not create ${GAME_DIR}/~HeadlessDebug.txt (game dir not writable?)" >&2
 fi
 
+# One shared X display is enough: every instance opens its own window on it.
 XVFB_DISPLAY=:99
 Xvfb "${XVFB_DISPLAY}" -screen 0 1280x1024x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
 XVFB_PID=$!
-cleanup() { kill "${XVFB_PID}" 2>/dev/null || true; }
-trap cleanup EXIT INT TERM
 
 XVFB_SOCKET="/tmp/.X11-unix/X${XVFB_DISPLAY#:}"
 for _ in $(seq 1 100); do
@@ -58,6 +71,47 @@ export DISPLAY="${XVFB_DISPLAY}"
 
 cd "${GAME_DIR}"
 
-echo "[sjg] starting headless server: map='${MAP}', udp=${PORT}, display=${DISPLAY}, wineprefix=${WINEPREFIX}"
+declare -a PIDS
 
-exec wine SovietJumpGame.exe -batchmode "${MAP}"
+start_instance() {
+    local idx="$1"
+    local port=$((BASE_PORT + idx))
+    echo "[sjg] starting match instance ${idx}: map='${MAP}', udp=${port}, display=${DISPLAY}, wineprefix=${WINEPREFIX}"
+    SJG_HOST_PORT="${port}" wine SovietJumpGame.exe -batchmode "${MAP}" &
+    PIDS[$idx]=$!
+}
+
+stop_all() {
+    echo "[sjg] shutting down"
+    for pid in "${PIDS[@]:-}"; do
+        [ -n "${pid}" ] && kill "${pid}" 2>/dev/null || true
+    done
+    kill "${XVFB_PID}" 2>/dev/null || true
+    exit 0
+}
+trap stop_all INT TERM
+
+for i in $(seq 0 $((COUNT - 1))); do
+    start_instance "${i}"
+    # Stagger starts: simultaneous Wine/Unity boots thrash the shared prefix.
+    sleep 5
+done
+
+echo "[sjg] ${COUNT} match instance(s) running on UDP ${BASE_PORT}-$((BASE_PORT + COUNT - 1))"
+
+# Supervise: restart any instance that exits (a finished match shuts its own
+# game down, so this is also how the next fresh lobby comes up).
+while true; do
+    for i in $(seq 0 $((COUNT - 1))); do
+        pid="${PIDS[$i]:-}"
+        [ -n "${pid}" ] || continue
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            wait "${pid}" 2>/dev/null
+            rc=$?
+            echo "[sjg] match instance ${i} exited (code ${rc}); restarting in 10s"
+            sleep 10
+            start_instance "${i}"
+        fi
+    done
+    sleep 5
+done

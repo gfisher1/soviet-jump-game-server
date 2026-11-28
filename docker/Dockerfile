@@ -41,7 +41,8 @@ COPY gameserver/run-headless.sh /usr/local/bin/sjg-run-headless
 RUN chmod +x /usr/local/bin/sjg-gameserver /usr/local/bin/sjg-run-headless
 
 EXPOSE 8080/tcp
-EXPOSE 42010/udp
+# One match instance per port, starting at SJG_GAME_PORT (SJG_MATCH_COUNT of them).
+EXPOSE 42010-42012/udp
 
 # Default role: the backend.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]

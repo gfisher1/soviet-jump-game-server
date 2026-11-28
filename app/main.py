@@ -33,7 +33,7 @@ GAME_PORT = int(os.environ.get("SJG_GAME_PORT", "42010"))
 JWT_SECRET = os.environ.get("SJG_JWT_SECRET", "sjg-local-secret")
 DEFAULT_ACCOUNT_GROUP = os.environ.get("SJG_ACCOUNT_GROUP", "Administrator")
 
-app = FastAPI(title="Soviet Jump Game - local backend", version="0.1.0")
+app = FastAPI(title="Soviet Jump Game - local backend", version="1.2.0")
 
 # In-memory registry of game servers (populated via /server/heartbeat).
 _servers: Dict[str, "ServerInstance"] = {}
@@ -69,7 +69,7 @@ def _static_servers() -> List["ServerInstance"]:
             Port=port,
             Region="USSR",
             State="AcceptingPlayers",
-            Metadata={"Name": name, "MaxPlayers": 48, "Static": True},
+            Metadata={"Name": name, "MaxPlayers": 20, "Static": True},
         ))
     return out
 
@@ -83,6 +83,7 @@ class ServerListing(BaseModel):
     maxPlayers: int
     map: str = ""
     region: str = "USSR"
+    state: str = "AcceptingPlayers"
     private: bool = False
     password: bool = False
 
@@ -152,11 +153,53 @@ def _minimal(inst: ServerInstance) -> MinimalServerInstance:
     )
 
 
+def _max_players(inst: ServerInstance) -> int:
+    try:
+        return int((inst.Metadata or {}).get("MaxPlayers", 20) or 20)
+    except (TypeError, ValueError):
+        return 20
+
+
+def _prune_stale() -> None:
+    now = _time.time()
+    for sid in list(_servers):
+        if now - _server_seen.get(sid, 0) > SERVER_STALE_SECONDS:
+            _servers.pop(sid, None)
+            _server_seen.pop(sid, None)
+
+
+def _pick_server() -> Optional[ServerInstance]:
+    """Best live server to send a new player to.
+
+    A player may only join a server whose round has not started yet (joining mid-round
+    spawns them into the closing wall), so strongly prefer servers that report
+    AcceptingPlayers/ConfiguringGame and still have a free slot, fullest lobby first so
+    players land together. When every live server is mid-round, hand out the least-full
+    one anyway (the client patches retry matchmaking and will land in the next lobby).
+    """
+    _prune_stale()
+
+    def has_capacity(inst: ServerInstance) -> bool:
+        return len(inst.Players or []) < _max_players(inst)
+
+    accepting = [s for s in _servers.values()
+                 if s.State in ("AcceptingPlayers", "ConfiguringGame") and has_capacity(s)]
+    if accepting:
+        return max(accepting, key=lambda s: len(s.Players or []))
+
+    busy = [s for s in _servers.values() if has_capacity(s)]
+    if busy:
+        return min(busy, key=lambda s: len(s.Players or []))
+
+    return None
+
+
 def configured_server() -> ServerInstance:
-    """The statically-configured game server (see SJG_PUBLIC_HOST / SJG_GAME_PORT)."""
-    for inst in _servers.values():
-        if inst.State in ("AcceptingPlayers", "ConfiguringGame", "MatchRunning"):
-            return inst
+    """The matchmaking pick: the best live server, else the statically-configured
+    fallback (see SJG_PUBLIC_HOST / SJG_GAME_PORT)."""
+    inst = _pick_server()
+    if inst is not None:
+        return inst
     return ServerInstance(
         SessionId="localdev",
         Address=PUBLIC_HOST,
@@ -229,7 +272,6 @@ async def heartbeat(inst: ServerInstance, request: Request) -> Dict[str, bool]:
 @app.get("/servers")
 async def list_servers() -> List[ServerListing]:
     """Server browser: the list of currently-registered + configured game servers."""
-    now = _time.time()
     out: List[ServerListing] = []
 
     def add(inst: ServerInstance) -> None:
@@ -240,20 +282,18 @@ async def list_servers() -> List[ServerListing]:
             ip=inst.Address,
             port=inst.Port,
             players=len(inst.Players or []),
-            maxPlayers=int(md.get("MaxPlayers", 50) or 50),
+            maxPlayers=_max_players(inst),
             map=str(md.get("Map", "")),
             region=inst.Region,
+            state=inst.State or "AcceptingPlayers",
             private=bool(inst.Private),
         ))
 
     for inst in _static_servers():
         add(inst)
 
-    for sid, inst in list(_servers.items()):
-        if now - _server_seen.get(sid, 0) > SERVER_STALE_SECONDS:
-            _servers.pop(sid, None)
-            _server_seen.pop(sid, None)
-            continue
+    _prune_stale()
+    for inst in _servers.values():
         add(inst)
 
     out.sort(key=lambda s: (s.private, -s.players))

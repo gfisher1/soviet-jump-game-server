@@ -2,7 +2,7 @@
 #
 # ONE image, TWO services (both roles of the same build):
 #   sjg-api         the FastAPI backend (auth + server browser)      -> TCP 8080
-#   sjg-gameserver  the retail game run headless (the real server)   -> UDP 42010
+#   sjg-gameserver  the retail game run headless (the real server)   -> UDP 42010+
 #
 # Quick start:
 #   export SJG_GAME_DIR="/path/to/Soviet Jump Game"   # your retail copy
@@ -10,7 +10,11 @@
 #
 # Clients then point Server.ApiBaseUrl at http://<host>:8080/ and connect to
 # <host>:42010. Nothing else is required: the gameserver registers itself with
-# the backend (heartbeat) and fills empty slots with bots.
+# the backend (heartbeat) and fills empty slots with bots once a round starts.
+#
+# One game process hosts one match at a time. SJG_MATCH_COUNT (default 1) runs
+# that many instances side by side on consecutive UDP ports starting at
+# SJG_GAME_PORT - publish the whole range (see below).
 
 services:
   sjg-api:
@@ -35,11 +39,15 @@ services:
       - sjg-api
     entrypoint: ["/usr/local/bin/sjg-gameserver"]
     ports:
-      - "${SJG_GAME_PORT:-42010}:42010/udp"
+      # Publish the whole instance range: SJG_GAME_PORT .. +SJG_MATCH_COUNT-1.
+      - "${SJG_GAME_PORT:-42010}-${SJG_GAME_PORT_END:-42012}:${SJG_GAME_PORT:-42010}-${SJG_GAME_PORT_END:-42012}/udp"
     environment:
       SJG_GAME_DIR: /game
       SJG_MATCH_MAP: ${SJG_MATCH_MAP:-Soviet Jump Game Map A}
       SJG_GAME_PORT: ${SJG_GAME_PORT:-42010}
+      # How many matches to run side by side (one game process each, on
+      # consecutive UDP ports starting at SJG_GAME_PORT).
+      SJG_MATCH_COUNT: ${SJG_MATCH_COUNT:-1}
       # So the auto-registered heartbeat advertises a routable address.
       SJG_PUBLIC_HOST: ${SJG_PUBLIC_HOST:-127.0.0.1}
       WINEPREFIX: /wine
