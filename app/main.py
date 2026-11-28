@@ -33,7 +33,7 @@ GAME_PORT = int(os.environ.get("SJG_GAME_PORT", "42010"))
 JWT_SECRET = os.environ.get("SJG_JWT_SECRET", "sjg-local-secret")
 DEFAULT_ACCOUNT_GROUP = os.environ.get("SJG_ACCOUNT_GROUP", "Administrator")
 
-app = FastAPI(title="Soviet Jump Game - local backend", version="1.2.0")
+app = FastAPI(title="Soviet Jump Game - local backend", version="1.2.1")
 
 # In-memory registry of game servers (populated via /server/heartbeat).
 _servers: Dict[str, "ServerInstance"] = {}
@@ -171,11 +171,13 @@ def _prune_stale() -> None:
 def _pick_server() -> Optional[ServerInstance]:
     """Best live server to send a new player to.
 
-    A player may only join a server whose round has not started yet (joining mid-round
-    spawns them into the closing wall), so strongly prefer servers that report
-    AcceptingPlayers/ConfiguringGame and still have a free slot, fullest lobby first so
-    players land together. When every live server is mid-round, hand out the least-full
-    one anyway (the client patches retry matchmaking and will land in the next lobby).
+    A player may only join a server that is still in its waiting area (its round has not
+    started yet) — joining any later phase spawns them into the closing wall. So only
+    consider servers that report AcceptingPlayers (or an unknown/empty state, treated as
+    accepting for compatibility) and still have a free slot, fullest lobby first so
+    players land together. When every live server has left its waiting area, return None
+    so the caller falls back / the client retries rather than dropping the player into a
+    match that already started.
     """
     _prune_stale()
 
@@ -183,13 +185,9 @@ def _pick_server() -> Optional[ServerInstance]:
         return len(inst.Players or []) < _max_players(inst)
 
     accepting = [s for s in _servers.values()
-                 if s.State in ("AcceptingPlayers", "ConfiguringGame") and has_capacity(s)]
+                 if (s.State or "AcceptingPlayers") == "AcceptingPlayers" and has_capacity(s)]
     if accepting:
         return max(accepting, key=lambda s: len(s.Players or []))
-
-    busy = [s for s in _servers.values() if has_capacity(s)]
-    if busy:
-        return min(busy, key=lambda s: len(s.Players or []))
 
     return None
 
